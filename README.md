@@ -364,13 +364,21 @@ Launch the application:
 uvicorn main:app --reload --port 8000
 ```
 
+#### Dual NLI Backend Configuration:
+VeriFact supports both the Milestone 4 fine-tuned local model and the Milestone 3 Groq zero-shot baseline via the `NLI_BACKEND` environment variable:
+- `NLI_BACKEND=local`: Uses the fine-tuned DeBERTa classifier located at `models/verifact-nli` (or specified via `LOCAL_NLI_PATH`).
+- `NLI_BACKEND=groq`: Uses `openai/gpt-oss-120b` zero-shot inference via Groq.
+- **Automatic Fallback:** If `NLI_BACKEND=local` is selected but model weights are not found or unhydrated (e.g. unpulled Git LFS pointers), the server will log an informative warning and automatically fall back to Groq without crashing.
+
+#### Reproducible GPU Training (Google Colab):
+To train or re-train the local DeBERTa model using a free GPU on Google Colab, open and run the provided notebook:
+- [`notebooks/train_nli_colab.ipynb`](file:///Users/nikhilkumar/Documents/VeriFactt/notebooks/train_nli_colab.ipynb)
+
 Open the interactive Swagger UI:
 
 [http://localhost:8000/docs](http://localhost:8000/docs)
 
-Use the `/verify` endpoint to submit a source clinical note and a discharge-summary draft. The endpoint decomposes the draft into atomic claims, retrieves evidence, applies local NLI classification and deterministic rules, and returns claim-level verdicts and a factuality score.
-
-The application requires a configured Groq API key for claim decomposition and a valid local NLI checkpoint for trained-model inference.
+Use the `/verify` endpoint to submit a source clinical note and a discharge-summary draft. The endpoint decomposes the draft into atomic claims, retrieves evidence, applies NLI classification (local DeBERTa or Groq zero-shot) and deterministic rules, and returns claim-level verdicts and a factuality score.
 
 ### End-to-End Smoke Test
 

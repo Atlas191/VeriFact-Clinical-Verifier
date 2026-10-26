@@ -1,1 +1,5 @@
-models/** filter=lfs diff=lfs merge=lfs -text
+# Track large model weights with Git LFS (exclude JSON and configuration files)
+*.safetensors filter=lfs diff=lfs merge=lfs -text
+*.bin filter=lfs diff=lfs merge=lfs -text
+*.pt filter=lfs diff=lfs merge=lfs -text
+*.model filter=lfs diff=lfs merge=lfs -text

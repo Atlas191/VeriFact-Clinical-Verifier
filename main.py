@@ -31,14 +31,29 @@ DEFAULT_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
 indexer = ClinicalVectorIndexer(collection_name="verifact_active_notes")
 retriever = PremiseRetriever(indexer=indexer)
 rule_checker = DeterministicConsistencyChecker()
-MODEL_DIR = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)),
-    "models",
-    "verifact-nli"
+MODEL_DIR = os.environ.get(
+    "LOCAL_NLI_PATH",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "verifact-nli")
 )
 
-local_nli = LocalNLI(MODEL_DIR)
-print(f"[VeriFact] Local NLI model loaded from: {MODEL_DIR}")
+# NLI Backend selection: "local" (fine-tuned DeBERTa) or "groq" (zero-shot LLM)
+NLI_BACKEND = os.environ.get("NLI_BACKEND", "local").lower()
+local_nli = None
+
+if NLI_BACKEND == "local":
+    if LocalNLI.is_available(MODEL_DIR):
+        try:
+            local_nli = LocalNLI(MODEL_DIR)
+            print(f"[VeriFact] Local trained NLI model loaded successfully from: {MODEL_DIR}")
+        except Exception as e:
+            print(f"[Warning] Failed to initialize local NLI model ({e}). Falling back to Groq zero-shot NLI.")
+            NLI_BACKEND = "groq"
+    else:
+        print(f"[Info] Local NLI model weights not found or unhydrated at '{MODEL_DIR}'.")
+        print("[Info] Falling back to Groq zero-shot NLI backend (openai/gpt-oss-120b).")
+        NLI_BACKEND = "groq"
+else:
+    print(f"[VeriFact] Active NLI backend: Groq zero-shot ({DEFAULT_MODEL})")
 
 # ---------------------------------------------------------
 # Application Setup
@@ -200,6 +215,16 @@ Return a JSON object:
         return {"verdict": "UNSUPPORTED", "reasoning": f"Groq NLI error: {str(e)}"}
 
 
+def check_nli(premise_text: str, claim_text: str) -> dict:
+    """
+    Executes semantic NLI comparing an atomic claim against retrieved premise context.
+    Dispatches to local fine-tuned DeBERTa if active, or Groq zero-shot baseline.
+    """
+    if NLI_BACKEND == "local" and local_nli is not None:
+        return local_nli.predict(premise_text, claim_text)
+    return check_nli_groq(premise_text=premise_text, claim_text=claim_text)
+
+
 # ---------------------------------------------------------
 # API Endpoints
 # ---------------------------------------------------------
@@ -208,7 +233,8 @@ def root():
     return {
         "status": "online",
         "service": "VeriFact Factuality Verifier",
-        "model": DEFAULT_MODEL,
+        "model": DEFAULT_MODEL if NLI_BACKEND == "groq" else "DeBERTa-v3-base-local",
+        "nli_backend": NLI_BACKEND,
         "vector_store": "Qdrant In-Memory",
         "embedding_model": "all-MiniLM-L6-v2"
     }
@@ -260,13 +286,16 @@ def verify_discharge_summary(req: VerifyRequest):
         )
         premise_text = retrieval_res["premise_text"]
 
-        # Step 4a: Semantic NLI
-        nli_out=local_nli.predict(premise_text,claim.claim_text)
-        nli_verdict = nli_out["verdict"]
-        reasoning = (
-            "Trained local DeBERTa NLI prediction. "
-            f"Class probabilities: {nli_out['probs']}"
-        )
+        # Step 4a: Semantic NLI (Dynamic local DeBERTa or Groq zero-shot)
+        nli_out = check_nli(premise_text, claim.claim_text)
+        nli_verdict = nli_out.get("verdict", "UNSUPPORTED")
+        if "probs" in nli_out:
+            reasoning = (
+                f"Trained local DeBERTa NLI prediction: {nli_verdict}. "
+                f"Class probabilities: {nli_out['probs']}"
+            )
+        else:
+            reasoning = nli_out.get("reasoning", "Semantic NLI evaluation")
 
 
         # Step 4b: Deterministic Rule Check

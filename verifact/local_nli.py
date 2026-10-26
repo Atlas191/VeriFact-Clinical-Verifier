@@ -4,26 +4,77 @@ Local (trained) NLI backend for VeriFact. Drop-in alternative to the Groq zero-s
     nli = LocalNLI("models/verifact-nli")
     nli.predict(premise, claim) -> {"verdict": "ENTAILED|CONTRADICTED|UNSUPPORTED", "reasoning": str, "probs": {...}}
 """
+import os
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 import torch
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
+# Standardized canonical 3-way labels
 LABELS = ["ENTAILED", "CONTRADICTED", "UNSUPPORTED"]
 
 
 class LocalNLI:
-    def __init__(self, model_dir: str = "models/verifact-nli", max_len: int = 256, device: str = None):
-        if not Path(model_dir).exists():
+    def __init__(self, model_dir: str = "models/verifact-nli", max_len: int = 512, device: Optional[str] = None):
+        path = Path(model_dir)
+        if path.exists():
+            # Check for Git LFS text pointers instead of hydrated weights
+            cfg_file = path / "config.json"
+            if cfg_file.exists():
+                try:
+                    with open(cfg_file, "r", encoding="utf-8", errors="ignore") as f:
+                        first_line = f.readline()
+                        if first_line.startswith("version https://git-lfs"):
+                            raise RuntimeError(
+                                f"Model checkpoint at '{model_dir}' contains unpopulated Git LFS pointer files "
+                                f"rather than binary weights. Run 'git lfs pull', host weights on Hugging Face Hub, "
+                                f"or set NLI_BACKEND=groq to use zero-shot LLM inference."
+                            )
+                except UnicodeDecodeError:
+                    pass
+        elif not ("/" in model_dir and not model_dir.startswith((".", "/"))):
+            # Not a local path and not a valid Hugging Face hub id (e.g., 'username/repo')
             raise FileNotFoundError(
-                f"Trained NLI model not found at '{model_dir}'. Run: python train/train_nli.py")
-        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+                f"Trained NLI model not found at '{model_dir}'. Run: python train/train_nli.py, "
+                f"or set NLI_BACKEND=groq."
+            )
+
+        if device:
+            self.device = device
+        elif torch.cuda.is_available():
+            self.device = "cuda"
+        elif getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+            self.device = "mps"
+        else:
+            self.device = "cpu"
+
         self.tok = AutoTokenizer.from_pretrained(model_dir)
         self.model = AutoModelForSequenceClassification.from_pretrained(model_dir).to(self.device).eval()
         self.max_len = max_len
-        # trust the label order saved in the checkpoint config
-        self.id2label = {int(i): l for i, l in self.model.config.id2label.items()}
+
+        # Trust label mapping saved in checkpoint config, fallback to default
+        if hasattr(self.model.config, "id2label") and self.model.config.id2label:
+            self.id2label = {int(i): l for i, l in self.model.config.id2label.items()}
+        else:
+            self.id2label = {0: "ENTAILED", 1: "UNSUPPORTED", 2: "CONTRADICTED"}
+
+    @staticmethod
+    def is_available(model_dir: str = "models/verifact-nli") -> bool:
+        """Checks if a valid, hydrated local checkpoint exists without raising exceptions."""
+        p = Path(model_dir)
+        if not p.exists():
+            return False
+        cfg = p / "config.json"
+        if not cfg.exists():
+            return False
+        try:
+            with open(cfg, "r", encoding="utf-8", errors="ignore") as f:
+                if f.readline().startswith("version https://git-lfs"):
+                    return False
+        except Exception:
+            return False
+        return True
 
     @torch.no_grad()
     def predict_batch(self, pairs: List[tuple]) -> List[Dict]:

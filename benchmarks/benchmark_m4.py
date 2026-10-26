@@ -73,11 +73,27 @@ def main():
     ap.add_argument("--model_dir", default=str(ROOT / "models" / "verifact-nli"))
     ap.add_argument("--with-groq", action="store_true")
     ap.add_argument("--no-retrieval", action="store_true")
+    ap.add_argument("--only-groq", action="store_true", help="Run only Groq baseline evaluation")
     ap.add_argument("--out", default=str(ROOT / "benchmarks" / "benchmark_m4_results.json"))
     a = ap.parse_args()
 
     from verifact.local_nli import LocalNLI
-    nli = LocalNLI(a.model_dir)
+    has_local = LocalNLI.is_available(a.model_dir) and not a.only_groq
+    nli = None
+
+    if has_local:
+        try:
+            nli = LocalNLI(a.model_dir)
+            print(f"[benchmark] Loaded trained NLI model from '{a.model_dir}'")
+        except Exception as e:
+            print(f"[benchmark warning] Could not load local model ({e})")
+            has_local = False
+    else:
+        if not a.only_groq and not a.with_groq:
+            print(f"[benchmark warning] Local model at '{a.model_dir}' is unpopulated or not available.")
+            print("Auto-enabling Groq evaluation. (To evaluate trained model, download weights or train first).")
+            a.with_groq = True
+
     rules = DeterministicConsistencyChecker()
     data = load_benchmark()
 
@@ -91,11 +107,15 @@ def main():
         print("[info] --no-retrieval: using the full note as premise")
 
     groq_client = groq_model = None
-    if a.with_groq:
+    if a.with_groq or a.only_groq:
         from dotenv import load_dotenv
         from groq import Groq
         load_dotenv(ROOT / ".env")
-        groq_client = Groq(api_key=os.environ["GROQ_API_KEY"])
+        api_key = os.environ.get("GROQ_API_KEY")
+        if not api_key:
+            print("[error] GROQ_API_KEY is required when evaluating Groq.")
+            sys.exit(1)
+        groq_client = Groq(api_key=api_key)
         groq_model = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
 
     rows = []
@@ -103,23 +123,41 @@ def main():
         for c in item["claims"]:
             premise = (retriever.retrieve_premise_for_claim(c["claim"], item["note_id"], top_k=2)["premise_text"]
                        if retriever else item["note_text"])
-            t = nli.predict(premise, c["claim"])
             rv, rr = rules.check_claim(c["claim"], premise)
             row = {"note_id": item["note_id"], "claim": c["claim"], "ground_truth": c["ground_truth"],
-                   "trained_pred": t["verdict"], "trained_probs": t["probs"], "rule_pred": rv, "rule_reason": rr,
-                   "trained_plus_rules_pred": arbitrate(t["verdict"], rv)}
+                   "rule_pred": rv, "rule_reason": rr}
+
+            if has_local and nli:
+                t = nli.predict(premise, c["claim"])
+                row["trained_pred"] = t["verdict"]
+                row["trained_probs"] = t["probs"]
+                row["trained_plus_rules_pred"] = arbitrate(t["verdict"], rv)
+
             if groq_client:
                 g = groq_nli(groq_client, groq_model, premise, c["claim"])
                 row["groq_pred"] = g
                 row["groq_plus_rules_pred"] = arbitrate(g, rv)
+
             rows.append(row)
-            print(f"GT={c['ground_truth']:<12} trained={t['verdict']:<12} +rules={row['trained_plus_rules_pred']:<12} {c['claim'][:60]}")
+            pred_summary = ""
+            if has_local:
+                pred_summary += f" trained={row['trained_pred']:<12} +rules={row['trained_plus_rules_pred']:<12}"
+            if groq_client:
+                pred_summary += f" groq={row['groq_pred']:<12} +rules={row['groq_plus_rules_pred']:<12}"
+            print(f"GT={c['ground_truth']:<12}{pred_summary} {c['claim'][:50]}")
 
     y = [r["ground_truth"] for r in rows]
-    configs = {"Trained DeBERTa (NLI only)": "trained_pred",
-               "Trained DeBERTa + Rules": "trained_plus_rules_pred"}
-    if a.with_groq:
-        configs.update({"Groq zero-shot (NLI only)": "groq_pred", "Groq zero-shot + Rules": "groq_plus_rules_pred"})
+    configs = {}
+    if has_local:
+        configs.update({
+            "Trained DeBERTa (NLI only)": "trained_pred",
+            "Trained DeBERTa + Rules": "trained_plus_rules_pred"
+        })
+    if groq_client:
+        configs.update({
+            "Groq zero-shot (NLI only)": "groq_pred",
+            "Groq zero-shot + Rules": "groq_plus_rules_pred"
+        })
 
     print("\n" + "=" * 96)
     print(f"{'Config':<30}{'Acc':>8}{'MacroF1':>10}{'F1 ENT':>9}{'F1 CON':>9}{'F1 UNS':>9}{'#correct':>10}")
