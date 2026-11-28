@@ -1,21 +1,21 @@
 # VeriFact: Clinical Discharge Summary Factuality Verifier
 
-An automated two-stage clinical audit engine designed to detect, refute, and explain hallucinations in AI-generated hospital discharge summaries and care plans. 
+An automated clinical audit engine designed to detect, refute, and explain hallucinations in AI-generated hospital discharge summaries and care plans.
 
-VeriFact combines **dense semantic vector retrieval (Qdrant)**, **Natural Language Inference (Groq LLM)**, and a **deterministic rule consistency layer** with **priority arbitration** to guarantee zero-tolerance verification for safety-critical clinical attributes (dosages, frequencies, and dispositions).
+VeriFact combines **dense semantic vector retrieval (Qdrant + MiniLM)**, **Natural Language Inference (Synthea-trained DeBERTa-v3 or Groq LLM fallback)**, and a **deterministic clinical rule engine** with **priority arbitration** to catch safety-critical errors in dosages, frequencies, discontinued medications, and discharge dispositions.
 
 ---
 
 ## 1. Problem Statement & Clinical Motivation
 
-Large Language Models (LLMs) used to auto-generate clinical discharge summaries from electronic health record (EHR) progress notes frequently produce subtle, safety-critical hallucinations:
-- **Dosage Swaps & Alterations**: Modifying a dose (e.g., Aspirin 81mg $\rightarrow$ 80mg or 40mg, Metoprolol 25mg $\rightarrow$ 50mg).
-- **Cross-Talk Between Multiple Medications**: Binding the dosage or frequency of one drug to another when multiple medications are listed together.
-- **Schedule Discrepancies**: Shifting administration frequency (e.g., daily $\rightarrow$ twice daily).
-- **Temporal Incoherence**: Mentioning a drug started on Day 1 as a discharge medication, even though it was discontinued on Day 3.
-- **Disposition Contradictions**: Stating a patient was discharged "home" when the source record confirms transfer to a "skilled nursing facility (SNF)".
+Large Language Models (LLMs) used to draft hospital discharge summaries from raw Electronic Health Record (EHR) progress notes frequently introduce subtle, high-risk hallucinations:
+- **Near-Miss Dosage Alterations:** Modifying a dose slightly (e.g., Aspirin `81mg` $\rightarrow$ `80mg`, Prednisone `40mg` $\rightarrow$ `45mg`).
+- **Multi-Drug Cross-Talk:** Binding one medication's dosage or frequency to another drug in the same sentence.
+- **Schedule Discrepancies:** Shifting administration frequency (e.g., `BID` $\rightarrow$ `daily` or `TID`).
+- **Temporal Incoherence:** Listing a medication at discharge even though it was discontinued earlier during admission.
+- **Disposition Contradictions:** Stating a patient was discharged `home` when the EHR confirms transfer to a `skilled nursing facility (SNF)`.
 
-Standard zero-shot LLM evaluators often "soft-entail" these near-miss discrepancies because the overall sentence sounds clinically plausible. **VeriFact solves this by enforcing a deterministic priority layer that overrides semantic model verdicts whenever hard clinical contradictions are detected.**
+Zero-shot LLMs often "soft-entail" these near-miss discrepancies because the sentence remains clinically fluent. **VeriFact solves this with a dual-stream architecture where a deterministic rule layer strictly overrides soft AI entailments whenever hard clinical conflicts are detected.**
 
 ---
 
@@ -25,13 +25,13 @@ Standard zero-shot LLM evaluators often "soft-entail" these near-miss discrepanc
 flowchart TD
     subgraph S1["Stage 1: Ingestion & Decomposition"]
         A[Draft Discharge Summary] --> B[Atomic Claim Decomposition<br/>Groq: openai/gpt-oss-120b]
-        B --> C1[Medication Claims]
-        B --> C2[Dosage Claims]
-        B --> C3[Frequency & Disposition Claims]
+        B --> C1[Medication & Dosage Claims]
+        B --> C2[Frequency & Temporal Claims]
+        B --> C3[Diagnosis & Disposition Claims]
     end
 
     subgraph S2["Stage 2: Premise Indexing & Targeted Retrieval"]
-        D[Raw EHR Progress Note] --> E[ClinicalVectorIndexer<br/>Sliding Window 150w/30ov]
+        D[Raw EHR Progress Note] --> E[ClinicalVectorIndexer<br/>Sliding Window 150w / 30w overlap]
         E --> F[Dense Embeddings<br/>sentence-transformers/all-MiniLM-L6-v2]
         F --> G[(In-Memory Qdrant Store)]
         C1 & C2 & C3 --> H[PremiseRetriever<br/>top_k=2 Evidence Chunks]
@@ -40,385 +40,139 @@ flowchart TD
     end
 
     subgraph S3["Stage 3: Dual-Stream Verification & Arbitration"]
-        I --> J[Stream A: Trained DeBERTa NLI<br/>Local Classifier]
-        I --> K[Stream B: Deterministic Consistency Layer<br/>Spatial Dosage Binding + Frequency Regex]
-        
-        J --> L{Priority Arbitration Engine}
+        I --> J[Stream A: Semantic NLI<br/>Local DeBERTa-v3 zoRoo12/verifact-deberta-nli<br/>or Groq Fallback]
+        I --> K[Stream B: Deterministic Rule Engine<br/>Spatial Dosage Binding + Frequency Regex + Disposition]
+
+        J --> L{Priority Arbitration}
         K --> L
-        
-        L -->|Rule Contradiction Overrides NLI| M[Final Claim Verdict<br/>ENTAILED / CONTRADICTED / UNSUPPORTED]
-        M --> N[Factuality Score & Detailed Audit Report]
+
+        L -->|Rule CONTRADICTED Overrides NLI| M[Final Verdict<br/>ENTAILED / CONTRADICTED / UNSUPPORTED]
+        M --> N[Factuality Score & Streamlit Audit UI]
     end
 ```
 
-### Pipeline Flow:
-1. **Atomic Claim Decomposition**: Deconstructs complex summary sentences into isolated factual propositions with temporal tags ([`main.py`](file:///Users/nikhilkumar/Documents/VeriFactt/main.py)).
-2. **Sliding-Window Vector Indexing**: Splits monolithic EHR progress notes into overlapping chunks (150 words, 30 overlap) and stores them in an in-memory Qdrant collection ([`verifact/indexer.py`](file:///Users/nikhilkumar/Documents/VeriFactt/verifact/indexer.py)).
-3. **Premise Retrieval**: Retrieves only the top $k=2$ most relevant premise chunks per claim, preventing context dilution and hallucination ([`verifact/retriever.py`](file:///Users/nikhilkumar/Documents/VeriFactt/verifact/retriever.py)).
-4. **Dual Evaluation**:
-   - **Semantic Stream**: Queries `openai/gpt-oss-120b` via Groq for natural language inference (`ENTAILED`, `CONTRADICTED`, `UNSUPPORTED`).
-   - **Deterministic Stream**: Evaluates numeric dosage values, units, frequency schedules, and disposition groups using character-proximity regex ([`verifact/rules.py`](file:///Users/nikhilkumar/Documents/VeriFactt/verifact/rules.py)).
-5. **Priority Arbitration**: If the deterministic rule detects a mismatch, it **strictly overrides** any soft entailment by the LLM.
-
 ---
 
-## 3. Milestone Progress Breakdown
-
-### ✅ Milestone 1: Core Synthesis & API Foundations
-- **FastAPI Core**: Built asynchronous verification endpoints in [`main.py`](file:///Users/nikhilkumar/Documents/VeriFactt/main.py) with structured Pydantic schemas (`VerifyRequest`, `AtomicClaim`, `FinalClaimVerdict`, `VerifyResponse`).
-- **Groq LLM Integration**: Wired Groq API client with structured JSON output mode.
-- **Audit Scoring Algorithm**: Implemented composite factuality scoring ($\frac{\text{Entailed Claims}}{\text{Total Claims}} \times 100\%$).
-
-### ✅ Milestone 2: Modular Indexing, Premise Retrieval & Deterministic Rules
-- **Modular Vector Indexing ([`verifact/indexer.py`](file:///Users/nikhilkumar/Documents/VeriFactt/verifact/indexer.py))**:
-  - Implemented `ClinicalVectorIndexer` using `sentence-transformers/all-MiniLM-L6-v2` (384-dimensional dense vectors, local inference).
-  - Configured sliding-window word chunking (`chunk_size=150`, `overlap=30`) to avoid slicing clinical clauses mid-sentence.
-  - Initialized in-memory Qdrant instance (`QdrantClient(":memory:")`) with cosine distance and boolean payload filtering on `note_id`.
-- **Targeted Premise Retrieval ([`verifact/retriever.py`](file:///Users/nikhilkumar/Documents/VeriFactt/verifact/retriever.py))**:
-  - Implemented `PremiseRetriever` to pull the top-$k$ ($k=2$) highest-scoring evidence chunks per individual atomic claim.
-- **Deterministic Consistency Engine ([`verifact/rules.py`](file:///Users/nikhilkumar/Documents/VeriFactt/verifact/rules.py))**:
-  - **Spatial Proximity Dosage Binding**: Uses character-span distance ($\le 60$ characters) to bind dosages (`mg`, `mcg`, `units`, `g`, `ml`) strictly to adjacent drug mentions, preventing false cross-talk in multi-drug sentences.
-  - **Clause-Scoped Frequency Extraction**: Normalized clinical frequency mapping (`QD`, `BID`, `TID`, `QID`, `QHS`, `PRN`, `Q24H`, `Q12H`).
-  - **Disposition Conflict Detection**: Catches contradictions between discharge locations (e.g., `home` vs `SNF` / `hospice`).
-
-### ✅ Milestone 3: Data & Baseline Synchronization / Quantitative Ablation
-- **Ground-Truth Benchmark Suite ([`benchmarks/benchmark_m3.py`](file:///Users/nikhilkumar/Documents/VeriFactt/benchmarks/benchmark_m3.py))**:
-  - Built 40 curated MIMIC-IV-Ext-BHC evaluation claims spanning 5 clinical specialties: **Cardiology (Post-CABG)**, **Pulmonology (COPD Exacerbation)**, **Infectious Disease (Urosepsis)**, **Endocrinology (DKA)**, and **Neurology (Acute Stroke)**.
-- **Model Migration to `openai/gpt-oss-120b`**:
-  - Upgraded verification and baseline LLM to `openai/gpt-oss-120b` via Groq.
-  - Increased token generation limit (`max_tokens=800`) to provide ample room for reasoning without hitting JSON truncation errors.
-- **Claim Decomposition Prompt Refinements**:
-  - **Multi-Drug List Truncation Fix**: Instructed decomposer to parse all items following colons and commas without dropping entries.
-  - **Temporal Context Binding**: Forced decomposer to prefix claims with their temporal scope (e.g., `"Discharge Amlodipine dosage is 10mg"` vs `"Admission Amlodipine dosage is 10mg"`), preventing discontinued admission medications from being falsely verified.
-- **Ablation Study (Baseline vs. Hybrid VeriFact)**:
-  - Demonstrates a measurable **positive delta** proving that the deterministic consistency layer catches critical dosage mismatches that zero-shot LLMs miss.
-
----
-### ✅ Milestone 4: Trained NLI Model Implementation & Quantitative Evaluation
-
-- **Trained NLI Model (`verifact/local_nli.py`)**:
-  - Replaced the previous Groq-based zero-shot NLI inference component with a locally loaded, fine-tuned DeBERTa model.
-  - Initialized the classifier using `MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli` and adapted it for three-way clinical claim classification: `ENTAILED`, `CONTRADICTED`, and `UNSUPPORTED`.
-  - Integrated the trained classifier into the existing verification pipeline while retaining Groq for atomic claim decomposition.
-
-- **Synthetic Training Dataset (`train/make_data.py`)**:
-  - Implemented a dataset-generation pipeline to produce premise–claim pairs for NLI training.
-  - Generated **7,941 training pairs** and **883 validation pairs**, totalling **8,824 examples**.
-  - The generated dataset supports implementation and proof-of-concept evaluation; it is not a substitute for independently annotated clinical data.
-
-- **Model Fine-Tuning (`train/train_nli.py`)**:
-  - Implemented a dedicated training script to fine-tune the pretrained DeBERTa NLI checkpoint on the generated dataset.
-  - Executed training over **3 epochs** using a Google Colab T4 GPU.
-  - Disabled automatic mixed precision after an initial run produced NaN losses. The subsequent stable run reduced training loss from approximately **0.0773 in Epoch 1** to **0.0001 in Epoch 3**.
-  - Achieved **100% validation accuracy and macro-F1** on the generated validation set. Given the synthetic, template-based data, these results may overestimate generalization to real clinical documentation.
-
-- **Local Inference Integration (`main.py`)**:
-  - Connected `LocalNLI` to the FastAPI verification pipeline, replacing Groq-based semantic NLI inference with local model predictions.
-  - Preserved the existing claim decomposition, evidence retrieval, deterministic consistency checks, priority arbitration, and final factuality scoring components.
-  - Verified that the local model loads successfully and returns the expected three-class verdicts for supported, contradicted, and unsupported claim examples.
-
-- **Quantitative Benchmark Suite (`benchmarks/benchmark_m4.py`)**:
-  - Developed a dedicated benchmark containing **40 manually written premise–claim examples** to evaluate the trained NLI classifier.
-  - Executed the benchmark with retrieval disabled to evaluate classification on the provided premise–claim pairs independently of the retrieval pipeline.
-  - Saved the benchmark output to `benchmarks/benchmark_m4_results.json` for reproducibility and claim-level inspection.
-
-- **Benchmark Results (Trained NLI vs. NLI + Rules)**:
-  - The trained DeBERTa classifier achieved **95.00% accuracy (38/40 correct predictions)** and a **macro-F1 score of 0.9277**.
-  - Per-class F1 scores were **94.74% for ENTAILED**, **97.87% for CONTRADICTED**, and **85.71% for UNSUPPORTED**.
-  - The NLI-plus-rules configuration achieved the same accuracy and macro-F1 on this benchmark. The deterministic rules did not change any final predictions in this particular experiment.
-
-- **End-to-End API Smoke Testing (`/verify`)**:
-  - Integrated and tested the trained local classifier through the existing FastAPI `/verify` endpoint.
-  - Tested a source note and discharge-summary draft containing supported, contradicted, and unsupported medication claims.
-  - The test generated **9 atomic claims** and returned a factuality score of **55.56%**. The results included an entailed Aspirin 81 mg daily claim, a contradicted Lisinopril dosage claim, and an unsupported Amoxicillin claim.
-  - This test demonstrates successful API integration, not clinical validation.
-
-- **Limitations and Evaluation Caveats**:
-  - The training examples are synthetic, and the benchmark contains only 40 manually written claims.
-  - The benchmark disables retrieval; therefore, its scores do not represent the performance of the complete retrieval-and-verification pipeline.
-  - Two benchmark errors involved an unsupported oxygen claim predicted as contradicted and an entailed Clopidogrel claim predicted as unsupported.
-  - Further evaluation on larger, independently annotated clinical datasets is required before drawing conclusions about real-world clinical reliability.
-
-
-## 4. Quantitative Benchmark Results (Milestone 3)
-
-Benchmark executed on the 40-claim MIMIC-IV benchmark suite using `openai/gpt-oss-120b`:
-
-| Class / Category | Metric | Baseline (NLI Only) | Hybrid VeriFact (NLI + Rules) | Quantitative Delta |
-| :--- | :--- | :---: | :---: | :---: |
-| **ENTAILED** | Precision | 100.00% | 100.00% | +0.00% |
-| | Recall | 100.00% | 100.00% | +0.00% |
-| | F1-Score | 100.00% | 100.00% | +0.00% |
-| **CONTRADICTED** | Precision | 91.67% | 92.00% | +0.33% |
-| | Recall | 95.65% | 100.00% | **+4.35%** |
-| | F1-Score | 93.62% | 95.83% | **+2.22%** |
-| **UNSUPPORTED** | Precision | 83.33% | 100.00% | **+16.67%** |
-| | Recall | 71.43% | 71.43% | +0.00% |
-| | F1-Score | 76.92% | 83.33% | **+6.41%** |
-| **MACRO AVERAGE** | **F1-Score** | **90.18%** | **93.06%** | **+2.88%** |
-| **WEIGHTED AVERAGE** | **F1-Score** | **92.29%** | **94.69%** | **+2.40%** |
-| **OVERALL ACCURACY** | **Accuracy** | **92.50%** | **95.00%** | **+2.50% (38/40 Correct)** |
-
-*Complete claim-level logs and reasoning are saved in [`benchmarks/benchmark_m3_results.json`](file:///Users/nikhilkumar/Documents/VeriFactt/benchmarks/benchmark_m3_results.json).*
-
----
----
-
-## 5. Quantitative Benchmark Results (Milestone 4)
-
-The trained NLI classifier was evaluated on a 40-claim manually written benchmark using the fine-tuned DeBERTa model initialized from `MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli`. Retrieval was disabled to evaluate classification on the benchmark's supplied premise–claim pairs.
-
-| Class / Category | Metric | Trained DeBERTa NLI | DeBERTa NLI + Rules |
-| :--- | :--- | :---: | :---: |
-| **ENTAILED** | F1-Score | 94.74% | 94.74% |
-| **CONTRADICTED** | F1-Score | 97.87% | 97.87% |
-| **UNSUPPORTED** | F1-Score | 85.71% | 85.71% |
-| **MACRO AVERAGE** | **F1-Score** | **92.77%** | **92.77%** |
-| **OVERALL ACCURACY** | **Accuracy** | **95.00% (38/40)** | **95.00% (38/40)** |
-
-### Error Analysis
-
-The benchmark produced two classification errors:
-
-- **Unsupported → Contradicted:** A claim about continuous 2 L nocturnal supplemental oxygen was predicted as contradicted.
-- **Entailed → Unsupported:** A claim about Clopidogrel 75 mg daily was predicted as unsupported.
-
-These errors indicate that the classifier may confuse missing evidence with explicit contradiction and may fail to recognize some supported clinical statements.
-
-### Interpretation and Limitations
-
-The trained classifier achieved 95.00% accuracy and a macro-F1 score of 0.9277 on this preliminary benchmark. Adding the deterministic rules did not change the final predictions for these 40 examples.
-
-This evaluation is limited to a small, manually written benchmark with retrieval disabled. The results demonstrate proof of concept and should not be interpreted as evidence of clinical validation or expected performance on real-world patient records.
-
-Complete benchmark output is saved in [`benchmarks/benchmark_m4_results.json`](benchmarks/benchmark_m4_results.json).
-
-
-## 6. Repository Structure
+## 3. Repository Structure
 
 ```text
-VeriFact-Clinical-Verifier/
-├── .env                              # API keys and model configuration (git-ignored)
-├── .gitignore                        # Excludes secrets, virtual environments, model weights and generated data
-├── requirements.txt                  # Core application dependencies
-├── requirements_m4.txt               # Additional dependencies for Milestone 4 training
-├── main.py                           # FastAPI application and verification pipeline
+VeriFactt/
+├── app.py                              # Modern Streamlit Clinical Audit Dashboard
+├── main.py                             # FastAPI backend & dual-backend verification pipeline
+├── requirements.txt                    # Consolidated Python dependencies
 ├── verifact/
-│   ├── __init__.py
-│   ├── indexer.py                    # Clinical vector indexing
-│   ├── retriever.py                  # Evidence premise retrieval
-│   ├── rules.py                      # Deterministic clinical consistency checks
-│   └── local_nli.py                  # Locally trained DeBERTa NLI inference
+│   ├── indexer.py                      # Sliding-window chunker + Qdrant in-memory indexer
+│   ├── retriever.py                    # Top-k premise retriever per atomic claim
+│   ├── rules.py                        # Spatial proximity dosage, frequency & disposition rules
+│   └── local_nli.py                    # Local DeBERTa-v3 NLI wrapper (HF Hub & local checkpoints)
 ├── train/
-│   ├── make_data.py                  # Synthetic premise–claim dataset generation
-│   └── train_nli.py                  # NLI model fine-tuning pipeline
-├── benchmarks/
-│   ├── benchmark_m3.py               # Milestone 3 benchmark
-│   ├── benchmark_m3_results.json     # Milestone 3 benchmark results
-│   ├── benchmark_m4.py               # Milestone 4 trained NLI benchmark
-│   └── benchmark_m4_results.json     # Milestone 4 benchmark results
-├── patches/
-│   └── main_local_nli.patch          # Local NLI integration patch
-└── README.md                         # Project documentation
-
-# Generated locally; excluded from Git:
-# models/verifact-nli/                # Fine-tuned model checkpoint and tokenizer
-# data/                               # Generated training and validation datasets
+│   ├── make_synthea_data.py            # Synthea EHR CSV -> grounded NLI dataset generator
+│   └── train_nli.py                    # FP32 PyTorch fine-tuning loop with NaN guard
+├── notebooks/
+│   └── train_nli_colab.ipynb           # 1-click Google Colab GPU training & HF Hub export
+└── benchmarks/
+    ├── benchmark_m3.py                 # 40-claim M3 benchmark & ablation (Groq baseline vs. Hybrid)
+    ├── benchmark_m3_results.json       # Recorded M3 benchmark outputs
+    ├── benchmark_m4.py                 # 40-claim M4 benchmark (Synthea DeBERTa vs. Hybrid)
+    └── benchmark_m4_results.json       # Recorded M4 benchmark outputs
 ```
 
-The Milestone 4 training scripts, local inference module, and benchmark artifacts extend the existing verification pipeline. The trained model checkpoint and generated datasets are excluded from version control to avoid committing large model weights and generated files. They must be generated or obtained separately before reproducing local inference and benchmark results.
+---
 
+## 4. Milestone Progress Breakdown
 
-## 7. Setup & Installation
+### Milestone 1: Core API & Factuality Scoring
+- Built FastAPI verification server ([`main.py`](file:///Users/nikhilkumar/Documents/VeriFactt/main.py)) with Pydantic schemas (`VerifyRequest`, `AtomicClaim`, `FinalClaimVerdict`, `VerifyResponse`).
+- Integrated Groq structured JSON outputs and implemented composite factuality scoring ($\frac{\text{Entailed Claims}}{\text{Total Claims}} \times 100\%$).
 
-### Prerequisites
+### Milestone 2: Modular Indexing, Retrieval & Deterministic Rules
+- **Vector Indexing ([`verifact/indexer.py`](file:///Users/nikhilkumar/Documents/VeriFactt/verifact/indexer.py)):** Sliding-window word chunking (`chunk_size=150`, `overlap=30`) + `sentence-transformers/all-MiniLM-L6-v2` embeddings in an in-memory Qdrant collection.
+- **Targeted Retrieval ([`verifact/retriever.py`](file:///Users/nikhilkumar/Documents/VeriFactt/verifact/retriever.py)):** Pulls top-$k$ ($k=2$) evidence chunks per atomic claim to prevent context dilution.
+- **Deterministic Rules ([`verifact/rules.py`](file:///Users/nikhilkumar/Documents/VeriFactt/verifact/rules.py)):** Character-proximity dosage binding ($\le 60$ chars), canonical frequency normalization (`QD`, `BID`, `TID`, `QID`, `QHS`, `PRN`), clinical stopword filtering, and disposition conflict detection.
 
-- Python 3.9 or higher.
-- A [Groq Cloud API key](https://console.groq.com/) for atomic claim decomposition.
-- Git for repository management.
-- Sufficient disk space for the trained DeBERTa model checkpoint.
-- A GPU is recommended for model training. CPU inference may be possible depending on available memory and hardware.
+### Milestone 3: Data Synchronization, Prompt Fixes & Ablation
+- **40-Claim Benchmark ([`benchmarks/benchmark_m3.py`](file:///Users/nikhilkumar/Documents/VeriFactt/benchmarks/benchmark_m3.py)):** Curated 40 clinical claims across 5 specialties (Cardiology, Pulmonology, Infectious Disease, Endocrinology, Neurology).
+- **LLM Upgrade & Prompt Fixes:** Migrated to `openai/gpt-oss-120b` (`max_tokens=800`), fixed multi-drug list truncation after colons, and enforced temporal context binding for discontinued medications.
 
-### Step 1: Clone the Repository and Create a Virtual Environment
+### Milestone 4: Synthea-Trained Local NLI Model & Streamlit UI
+- **Synthea EHR-to-NLI Pipeline ([`train/make_synthea_data.py`](file:///Users/nikhilkumar/Documents/VeriFactt/train/make_synthea_data.py)):** Converts MITRE's official Synthea EHR CSVs (`encounters`, `medications`, `conditions`, `observations`, `procedures`) into **12,083 training** and **2,819 validation** pairs with patient-level splitting and strict disjointness from the 40 benchmark drugs.
+- **FP32 Fine-Tuning ([`train/train_nli.py`](file:///Users/nikhilkumar/Documents/VeriFactt/train/train_nli.py)):** Fine-tuned `MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli` on Google Colab T4 GPU in full `float32` (preventing 16-bit `NaN` divergence), achieving **99.93% validation accuracy** and **0.9993 macro-F1** on held-out Synthea patients.
+- **Hugging Face Hub Hosting & Dual-Backend Dispatch:** Published the trained model at [`zoRoo12/verifact-deberta-nli`](https://huggingface.co/zoRoo12/verifact-deberta-nli) and wired `NLI_BACKEND=local|groq` with automatic fallback in [`main.py`](file:///Users/nikhilkumar/Documents/VeriFactt/main.py).
+- **Modern Streamlit UI ([`app.py`](file:///Users/nikhilkumar/Documents/VeriFactt/app.py)):** Interactive clinical audit dashboard with live backend health status, one-click presets, KPI metrics, verdict filters, Qdrant evidence inspection, and JSON report export.
 
+---
+
+## 5. Quantitative Benchmark Results
+
+### Milestone 3: Zero-Shot LLM (`openai/gpt-oss-120b`) vs. Hybrid VeriFact (40 Claims)
+
+| Metric | Baseline (Groq NLI Only) | Hybrid (Groq + Rules) | Delta |
+| :--- | :---: | :---: | :---: |
+| **Overall Accuracy** | 92.50% | **95.00%** (38/40) | **+2.50%** |
+| **Macro-F1** | 90.18% | **93.06%** | **+2.88%** |
+| **Weighted-F1** | 92.29% | **94.69%** | **+2.40%** |
+| **Contradicted F1** | 93.62% | **95.83%** | **+2.22%** |
+| **Unsupported F1** | 76.92% | **83.33%** | **+6.41%** |
+
+### Milestone 4: Synthea-Trained DeBERTa (`zoRoo12/verifact-deberta-nli`) with Qdrant Retrieval Enabled (40 Unseen Claims)
+
+| Configuration | Accuracy | Macro-F1 | `ENTAILED` F1 | `CONTRADICTED` F1 | `UNSUPPORTED` F1 | Correct |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Trained DeBERTa (NLI Only)** | 77.5% | 76.3% | 82.4% | 82.9% | 63.6% | 31 / 40 |
+| **Trained DeBERTa + Rules (Hybrid)** | **87.5%** | **84.5%** | **82.4%** | **93.3%** | **77.8%** | **35 / 40** |
+| **Rule Layer Delta** | **+10.0%** | **+8.2%** | +0.0% | **+10.4%** | **+14.2%** | **+4 Claims** |
+
+- **Zero Unsafe False Entailments:** Out of 30 `CONTRADICTED` and `UNSUPPORTED` claims, 0 were falsely predicted as `ENTAILED`.
+- **100% Override Precision:** All 4 deterministic rule overrides (`Home` vs. `SNF`, `Atorvastatin 25mg` vs. `80mg`, and `Insulin Glargine` `40`/`22` vs. `4 units`) fixed model misses.
+
+---
+
+## 6. Quickstart: Running Locally
+
+### 1. Setup Environment
 ```bash
-git clone https://github.com/Atlas191/VeriFact-Clinical-Verifier.git
-cd VeriFact-Clinical-Verifier
-
-python -m venv .venv
-```
-
-Activate the virtual environment on Windows PowerShell:
-
-```powershell
-.\.venv\Scripts\Activate.ps1
-```
-
-On Linux or macOS:
-
-```bash
+python3 -m venv .venv
 source .venv/bin/activate
-```
-
-### Step 2: Install Dependencies
-
-Install the core application dependencies:
-
-```bash
 pip install -r requirements.txt
 ```
 
-For Milestone 4 training and local NLI inference, install the additional dependencies:
-
-```bash
-pip install -r requirements_m4.txt
-```
-
-Use a compatible PyTorch installation for your hardware. GPU-enabled PyTorch is recommended for training in an environment with a supported GPU.
-
-### Step 3: Configure Environment Variables
-
-Create a `.env` file in the repository root:
-
+### 2. Configure `.env`
+Create a `.env` file in the project root:
 ```env
 GROQ_API_KEY=your_groq_api_key_here
 GROQ_MODEL=openai/gpt-oss-120b
+NLI_BACKEND=local
+LOCAL_NLI_PATH=zoRoo12/verifact-deberta-nli
 ```
+*(Set `NLI_BACKEND=groq` to run zero-shot cloud NLI without downloading DeBERTa weights. If local weights are unavailable, `main.py` automatically falls back to Groq.)*
 
-Replace the placeholder with your own API key. Never commit `.env` or expose API keys in the repository.
-
-### Step 4: Prepare the Trained NLI Checkpoint
-
-The locally trained NLI model is expected at:
-
-```text
-models/verifact-nli/
-```
-
-The checkpoint contains the fine-tuned model weights and tokenizer assets required by `verifact/local_nli.py`.
-
-The trained checkpoint and generated training data are excluded from version control because of their size and generated nature. Obtain the checkpoint separately or reproduce it using the Milestone 4 training pipeline before running local NLI inference.
-
-### Step 5: Verify the Installation
-
-Start the FastAPI server:
-
+### 3. Launch the Backend & Streamlit UI
+**Terminal 1 — FastAPI Backend:**
 ```bash
+source .venv/bin/activate
 uvicorn main:app --reload --port 8000
 ```
+*(Swagger API docs available at `http://127.0.0.1:8000/docs`)*
 
-Open the interactive API documentation at [http://localhost:8000/docs](http://localhost:8000/docs) and test the `/verify` endpoint.
-
-The server requires the configured Groq API key for claim decomposition and the trained checkpoint for local NLI inference.
-
-
-## 8. How to Run & Test
-
-### Option A: Run the Milestone 3 Benchmark
-
-The Milestone 3 benchmark evaluates the baseline NLI pipeline and the hybrid verification system on the existing 40-claim benchmark.
-
+**Terminal 2 — Modern Streamlit Dashboard:**
 ```bash
-python benchmarks/benchmark_m3.py
+source .venv/bin/activate
+streamlit run app.py
 ```
-
-The benchmark reports classification metrics and saves its results to `benchmarks/benchmark_m3_results.json`.
-
-### Option B: Generate the Milestone 4 Training Dataset
-
-Generate synthetic premise–claim pairs for three-way NLI classification:
-
-```bash
-python train/make_data.py --n_notes 1500 --out data
-```
-
-The dataset-generation script creates training and validation files under `data/`. These generated files are excluded from version control.
-
-### Option C: Train the Local NLI Model
-
-After installing the Milestone 4 dependencies and generating the dataset, run:
-
-```bash
-python train/train_nli.py
-```
-
-The training script fine-tunes the configured pretrained DeBERTa NLI model. Check the script's configured arguments and output directory before training. The trained checkpoint must be available at `models/verifact-nli/` for the benchmark and local inference integration described below.
-
-### Option D: Run the Milestone 4 Benchmark
-
-Evaluate the trained NLI model on the preliminary 40-claim benchmark:
-
-```bash
-python benchmarks/benchmark_m4.py --model_dir models/verifact-nli --no-retrieval --out benchmarks/benchmark_m4_results.json
-```
-
-The `--no-retrieval` option evaluates the classifier on the benchmark's supplied premise–claim pairs without running the evidence-retrieval component. Results are written to `benchmarks/benchmark_m4_results.json`.
-
-The benchmark achieved 95.00% accuracy and a macro-F1 score of 0.9277 in the recorded run. These results are preliminary and do not establish clinical validity.
-
-### Option E: Run the FastAPI Verification Server
-
-Launch the application:
-
-```bash
-uvicorn main:app --reload --port 8000
-```
-
-#### Dual NLI Backend Configuration:
-VeriFact supports both the Milestone 4 fine-tuned local model and the Milestone 3 Groq zero-shot baseline via the `NLI_BACKEND` environment variable:
-- `NLI_BACKEND=local`: Uses the fine-tuned DeBERTa classifier located at `models/verifact-nli` (or specified via `LOCAL_NLI_PATH`).
-- `NLI_BACKEND=groq`: Uses `openai/gpt-oss-120b` zero-shot inference via Groq.
-- **Automatic Fallback:** If `NLI_BACKEND=local` is selected but model weights are not found or unhydrated (e.g. unpulled Git LFS pointers), the server will log an informative warning and automatically fall back to Groq without crashing.
-
-#### Reproducible GPU Training (Google Colab):
-To train or re-train the local DeBERTa model using a free GPU on Google Colab, open and run the provided notebook:
-- [`notebooks/train_nli_colab.ipynb`](file:///Users/nikhilkumar/Documents/VeriFactt/notebooks/train_nli_colab.ipynb)
-
-Open the interactive Swagger UI:
-
-[http://localhost:8000/docs](http://localhost:8000/docs)
-
-Use the `/verify` endpoint to submit a source clinical note and a discharge-summary draft. The endpoint decomposes the draft into atomic claims, retrieves evidence, applies NLI classification (local DeBERTa or Groq zero-shot) and deterministic rules, and returns claim-level verdicts and a factuality score.
-
-### End-to-End Smoke Test
-
-A smoke test was performed using a source note containing Aspirin 81 mg and Lisinopril 40 mg, together with a draft containing a correct Aspirin claim, an incorrect Lisinopril dosage, and an unsupported Amoxicillin claim.
-
-The tested request produced nine atomic claims and a factuality score of 55.56%. The individual results included:
-
-- Aspirin 81 mg daily: `ENTAILED`
-- Lisinopril 80 mg daily: `CONTRADICTED`
-- Amoxicillin 500 mg: `UNSUPPORTED`
-
-This test confirms that the trained local NLI model was integrated into the API workflow for the tested input. It is an integration test, not a clinical performance evaluation.
-
+*(Opens in browser at `http://localhost:8501`)*
 
 ---
 
-## 9. Summary for Teammates & Next Steps
+## 7. Reproducing Training & Benchmarks
 
-| Component | Status | Implementation |
-| :--- | :---: | :--- |
-| Atomic Claim Decomposition | Complete | `main.py` — Groq-based claim decomposition |
-| Clinical Vector Indexing | Complete | `verifact/indexer.py` — dense embeddings and Qdrant |
-| Evidence Premise Retrieval | Complete | `verifact/retriever.py` — top-k evidence retrieval |
-| Deterministic Consistency Rules | Complete | `verifact/rules.py` — dosage, frequency, and disposition checks |
-| Trained NLI Model | Implemented | `verifact/local_nli.py` — local DeBERTa inference |
-| NLI Fine-Tuning Pipeline | Implemented | `train/make_data.py` and `train/train_nli.py` |
-| M3 Benchmark & Ablation | Complete | `benchmarks/benchmark_m3.py` and its results file |
-| M4 Trained NLI Benchmark | Evaluated | `benchmarks/benchmark_m4.py` — preliminary 40-claim evaluation |
-| FastAPI Integration | Smoke-tested | `/verify` endpoint with local NLI inference |
-
-### Future Work
-
-1. **Independent Clinical Evaluation:** Evaluate the trained model on a larger, independently annotated clinical dataset to measure generalization beyond synthetic training examples.
-2. **Expanded Benchmark Coverage:** Add varied clinical phrasing, medication attributes, negation, unsupported claims, and temporal contradictions.
-3. **Retrieval-Enabled Evaluation:** Run end-to-end benchmarks with evidence retrieval enabled to measure the complete verification pipeline.
-4. **Model Calibration and Error Analysis:** Investigate confidence calibration and errors involving unsupported oxygen claims and entailed Clopidogrel claims.
-5. **Clinical Safety Review:** Assess the system's limitations and failure modes before considering any real-world clinical use.
-
-### Milestone 4 Outcome
-
-Milestone 4 introduces a locally fine-tuned DeBERTa NLI classifier into the existing VeriFact pipeline. The implementation includes synthetic training-data generation, model fine-tuning, local inference, FastAPI integration, and a preliminary benchmark reporting 95.00% accuracy and a macro-F1 score of 0.9277 on 40 manually written claims.
-
-These results demonstrate implementation feasibility, not clinical validation. Further evaluation on representative clinical data is required to assess real-world reliability.
+- **Colab GPU Training:** Open [`notebooks/train_nli_colab.ipynb`](file:///Users/nikhilkumar/Documents/VeriFactt/notebooks/train_nli_colab.ipynb) in Google Colab (T4 GPU) to download Synthea CSVs, generate `data/train.jsonl` & `data/val.jsonl`, and fine-tune DeBERTa-v3.
+- **Local Data Generation & Training:**
+  ```bash
+  python train/make_synthea_data.py --synthea_dir data/synthea --out data
+  python train/train_nli.py --model MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli --epochs 3 --batch_size 16 --max_len 256 --out models/verifact-nli
+  ```
+- **Run Benchmarks:**
+  ```bash
+  python benchmarks/benchmark_m3.py
+  python benchmarks/benchmark_m4.py --model_dir zoRoo12/verifact-deberta-nli
+  ```
