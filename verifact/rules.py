@@ -62,11 +62,13 @@ class DeterministicConsistencyChecker:
 
     CLINICAL_STOPWORDS = {
         "daily", "twice", "three", "times", "once", "dose", "dosage", "prescribed",
-        "patient", "taking", "initiated", "administered", "started", "discharged",
-        "admitted", "history", "treatment", "therapy", "medication", "given", "with",
-        "home", "tablets", "capsules", "units", "puffs", "orders", "regimen",
-        "transitioned", "subcutaneous", "oral", "intravenous", "course", "schedule",
-        "secondary", "prevention", "basal", "management", "hospital", "clinic", "initial"
+        "patient", "taking", "initiated", "administered", "started", "discharge", "discharged",
+        "admission", "admitted", "history", "treatment", "therapy", "medication", "medications",
+        "given", "with", "home", "tablets", "capsules", "units", "puffs", "orders", "regimen",
+        "transitioned", "subcutaneous", "oral", "intravenous", "course", "schedule", "frequency",
+        "secondary", "prevention", "basal", "management", "hospital", "clinic", "initial",
+        "continue", "continued", "stopped", "discontinued", "status", "disposition", "route",
+        "current", "active", "resume", "resumed", "follow", "followup", "scheduled"
     }
 
     def extract_dosages(self, text: str) -> List[Tuple[float, str]]:

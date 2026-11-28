@@ -15,7 +15,9 @@ Examples
 Outputs:  models/verifact-nli/  (model + tokenizer + train_log.json)
 """
 import argparse
+import contextlib
 import json
+import math
 import random
 import time
 from pathlib import Path
@@ -71,6 +73,7 @@ def main():
     ap.add_argument("--max_len", type=int, default=256)
     ap.add_argument("--max_train", type=int, default=None, help="cap #train pairs (quick CPU runs)")
     ap.add_argument("--seed", type=int, default=13)
+    ap.add_argument("--bf16", action="store_true", help="Enable bfloat16 autocast (off by default for DeBERTa stability)")
     a = ap.parse_args()
 
     random.seed(a.seed); np.random.seed(a.seed); torch.manual_seed(a.seed)
@@ -82,6 +85,7 @@ def main():
     tok = AutoTokenizer.from_pretrained(a.model)
     model = AutoModelForSequenceClassification.from_pretrained(
         a.model, num_labels=3,
+        torch_dtype=torch.float32,
         id2label={i: l for i, l in enumerate(LABELS)}, label2id=L2I,
         ignore_mismatched_sizes=True)  # tolerate a classifier head with a different #labels
     model.to(device)
@@ -94,7 +98,8 @@ def main():
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=0.01)
     total = len(train_dl) * a.epochs
     sched = get_linear_schedule_with_warmup(opt, int(0.06 * total), total)
-    use_amp = device == "cuda" and torch.cuda.is_bf16_supported()
+    use_amp = a.bf16 and device == "cuda" and torch.cuda.is_bf16_supported()
+    amp_ctx = torch.autocast(device_type="cuda", dtype=torch.bfloat16) if use_amp else contextlib.nullcontext()
 
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
     log, best_f1, t0 = [], -1.0, time.time()
@@ -103,8 +108,10 @@ def main():
         run = 0.0
         for step, batch in enumerate(train_dl, 1):
             batch = {k: v.to(device) for k, v in batch.items()}
-            with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_amp):
+            with amp_ctx:
                 loss = model(**batch).loss
+            if math.isnan(loss.item()):
+                raise RuntimeError(f"NaN loss at epoch {ep} step {step}. Training aborted.")
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step(); sched.step(); opt.zero_grad()

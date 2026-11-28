@@ -61,10 +61,11 @@ class LocalNLI:
 
     @staticmethod
     def is_available(model_dir: str = "models/verifact-nli") -> bool:
-        """Checks if a valid, hydrated local checkpoint exists without raising exceptions."""
+        """Checks if a valid, hydrated local checkpoint or Hugging Face Hub repo ID is configured."""
         p = Path(model_dir)
         if not p.exists():
-            return False
+            # Allow Hugging Face Hub repo IDs like 'zoRoo12/verifact-deberta-nli'
+            return "/" in model_dir and not model_dir.startswith((".", "/", "models/"))
         cfg = p / "config.json"
         if not cfg.exists():
             return False
