@@ -4,7 +4,6 @@ Local (trained) NLI backend for VeriFact. Drop-in alternative to the Groq zero-s
     nli = LocalNLI("models/verifact-nli")
     nli.predict(premise, claim) -> {"verdict": "ENTAILED|CONTRADICTED|UNSUPPORTED", "reasoning": str, "probs": {...}}
 """
-import os
 from pathlib import Path
 from typing import Dict, List, Optional
 

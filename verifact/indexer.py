@@ -1,4 +1,3 @@
-import os
 from typing import List, Dict, Any, Optional
 from qdrant_client import QdrantClient, models
 from sentence_transformers import SentenceTransformer
