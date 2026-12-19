@@ -1,4 +1,5 @@
 import json
+import os
 import httpx
 import streamlit as st
 
@@ -162,12 +163,30 @@ PRESETS = {
 
 def fetch_health(api_url: str):
     try:
-        r = httpx.get(f"{api_url.rstrip('/')}/", timeout=3.0)
+        r = httpx.get(f"{api_url.rstrip('/')}/", timeout=2.0)
         if r.status_code == 200:
             return r.json()
     except Exception:
         return None
     return None
+
+
+def _sync_secrets_to_env():
+    """Copy Streamlit Cloud secrets into os.environ before importing the pipeline."""
+    try:
+        for key in ("GROQ_API_KEY", "GROQ_MODEL", "NLI_BACKEND", "LOCAL_NLI_PATH"):
+            if key in st.secrets and not os.environ.get(key):
+                os.environ[key] = str(st.secrets[key])
+    except Exception:
+        pass
+
+
+@st.cache_resource(show_spinner="Initializing VeriFact engine (Qdrant + embeddings)...")
+def load_standalone_engine():
+    """Load the verification pipeline in-process for standalone / Streamlit Cloud deployment."""
+    _sync_secrets_to_env()
+    import main as verifact_main
+    return verifact_main
 
 
 def badge_class(verdict: str) -> str:
@@ -183,19 +202,35 @@ def badge_class(verdict: str) -> str:
 # ---------------------------------------------------------
 with st.sidebar:
     st.markdown("### ⚙️ Engine Configuration")
-    api_url = st.text_input("FastAPI Backend URL", value="http://127.0.0.1:8000")
+    api_url = st.text_input("FastAPI Backend URL (optional)", value="http://127.0.0.1:8000")
     health = fetch_health(api_url)
+    standalone_engine = None
 
     if health:
-        st.success(f"Backend Online ({health.get('nli_backend', 'unknown').upper()})")
+        st.success(f"FastAPI Backend Online ({health.get('nli_backend', 'unknown').upper()})")
         st.caption(
             f"**NLI Model:** `{health.get('model', 'N/A')}`  \n"
             f"**Vector Store:** `{health.get('vector_store', 'Qdrant')}`  \n"
             f"**Embeddings:** `{health.get('embedding_model', 'MiniLM')}`"
         )
     else:
-        st.error("Backend Offline")
-        st.caption("Start the API server first:\n`uvicorn main:app --reload --port 8000`")
+        standalone_engine = load_standalone_engine()
+        info = standalone_engine.root()
+        st.success(f"Standalone Engine Online ({info.get('nli_backend', 'groq').upper()})")
+        st.caption(
+            f"**NLI Model:** `{info.get('model', 'N/A')}`  \n"
+            f"**Vector Store:** `{info.get('vector_store', 'Qdrant')}`  \n"
+            f"**Embeddings:** `{info.get('embedding_model', 'MiniLM')}`"
+        )
+        if not standalone_engine.groq_client:
+            user_key = st.text_input("Groq API Key", type="password", placeholder="gsk_...")
+            if user_key:
+                from groq import Groq
+                os.environ["GROQ_API_KEY"] = user_key
+                standalone_engine.groq_client = Groq(api_key=user_key)
+                st.success("Groq API key applied!")
+            else:
+                st.warning("Add `GROQ_API_KEY` in Streamlit Secrets or enter it above.")
 
     st.divider()
     top_k = st.slider("Qdrant Top-k Premise Chunks", min_value=1, max_value=5, value=2)
@@ -271,22 +306,37 @@ if run_btn:
     else:
         with st.spinner("Decomposing claims, retrieving Qdrant evidence, and running NLI + deterministic rules..."):
             try:
-                resp = httpx.post(
-                    f"{api_url.rstrip('/')}/verify",
-                    json={
-                        "note_id": note_id or "active_note",
-                        "source_note": source_note,
-                        "discharge_summary": discharge_summary,
-                        "top_k_premises": top_k,
-                    },
-                    timeout=60.0,
-                )
-                if resp.status_code == 200:
-                    st.session_state["last_result"] = resp.json()
+                if health:
+                    resp = httpx.post(
+                        f"{api_url.rstrip('/')}/verify",
+                        json={
+                            "note_id": note_id or "active_note",
+                            "source_note": source_note,
+                            "discharge_summary": discharge_summary,
+                            "top_k_premises": top_k,
+                        },
+                        timeout=60.0,
+                    )
+                    if resp.status_code == 200:
+                        st.session_state["last_result"] = resp.json()
+                    else:
+                        st.error(f"API returned status {resp.status_code}: {resp.text}")
                 else:
-                    st.error(f"API returned status {resp.status_code}: {resp.text}")
+                    if not standalone_engine.groq_client:
+                        st.error("GROQ_API_KEY is missing. Add it in Streamlit Secrets or the sidebar.")
+                    else:
+                        req = standalone_engine.VerifyRequest(
+                            note_id=note_id or "active_note",
+                            source_note=source_note,
+                            discharge_summary=discharge_summary,
+                            top_k_premises=top_k,
+                        )
+                        result = standalone_engine.verify_discharge_summary(req)
+                        st.session_state["last_result"] = (
+                            result.model_dump() if hasattr(result, "model_dump") else result.dict()
+                        )
             except Exception as exc:
-                st.error(f"Could not connect to backend at `{api_url}`: {exc}")
+                st.error(f"Verification failed: {exc}")
 
 # ---------------------------------------------------------
 # Results Dashboard
